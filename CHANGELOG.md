@@ -18,7 +18,7 @@ Changes in this fork compared with the upstream firmware (release of 9 Nov 2026)
 - **This week** usage and cost (elec and gas), **bill to date** (0x0A00/0x0A04), **billing period** (Price cmd 0x09).
 - **Running cost totals**: `Electricity cost (running total)` and `Gas cost (running total)` (`state_class: total`, never decrease). They add up the meter's own daily costs, **standing charges included**, so the Energy dashboard's costs match the bill instead of pricing usage only. To use them, in Settings → Dashboards → Energy, edit the electricity grid consumption and the gas source, choose **"Use an entity tracking the total costs"** and pick the matching running total.
 - **Electricity average unit rate today** and **electricity price tier** (for time-of-use tariffs).
-- **Supply status** (elec/gas binary sensors), **meter status** flags, **supplier name** (Device Management ProviderName), **supplier message** (Messaging Display Message).
+- **Supply status** (elec/gas binary sensors), **meter status** flags, **electricity and gas supplier names** (Device Management ProviderName, one per meter), **supplier message** (Messaging Display Message).
 - **Zigbee link quality** (LQI from each data frame).
 - **Electricity data stale / Gas data stale** binary sensors, replacing the single "Meter data stale" (gas uses the half hour's own end time, so a hub re-sending old data still counts as stale).
 - **Meter scaling** sensor: the scaling in use and whether it came from the meter or the defaults (see below).
@@ -32,6 +32,8 @@ Changes in this fork compared with the upstream firmware (release of 9 Nov 2026)
 - **Gas on endpoint 2 or 3.** Most installs get the gas meter's readings on endpoint 3 (endpoint 2 = gas tariff only), but some get them on endpoint 2. The firmware uses whichever sends gas readings first after boot (logged as `Gas meter data on endpoint N`) and ignores the other. Gas tariff is accepted from either. Electricity stays on endpoint 1; SMETS1 layouts aren't supported.
 
 ### Tariff handling
+- **Custom tariffs**, for suppliers that bill a tariff the meter doesn't have (e.g. an EV time-of-use tariff left off the meter): "Electricity tariff" = Meter / Custom single rate / Custom time-of-use (off-peak window may cross midnight), "Gas tariff" = Meter / Custom single rate. Prices, off-peak times and a "Bill period start day" are set in Home Assistant (first values from `substitutions`). On a custom tariff the tap prices the meter's kWh itself: cost today/yesterday/week/month/bill to date, the running total, unit rate and price tier. Default Meter, so nothing changes unless you choose one. The custom prices are also the fallback before the meter's tariff arrives, instead of fixed defaults.
+- **Tariff source** shows each fuel's source when a custom tariff is in use, e.g. `Elec: custom time-of-use | Gas: meter`.
 - **Future-tariff guard:** Price commands are applied only once their start time has passed; empty slots (start 0xFFFFFFFF) are ignored; a future tariff is logged once in advance.
 
 ### Security

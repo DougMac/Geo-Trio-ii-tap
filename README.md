@@ -1,6 +1,13 @@
 # Geo Trio II serial tap: local smart meter data for Home Assistant
 
-> **About this fork.** This is a fork of [gaza1994/Geo-Trio-ii-tap](https://github.com/gaza1994/Geo-Trio-ii-tap). The hardware and protocol write-up below is the original author's. The firmware here has been extended and tested on a SMETS2 install: export meter, gas power from the meter's half-hour samples, weekly figures, bill to date, billing period, running cost totals so the Energy dashboard's costs include the standing charges (choose "Use an entity tracking the total costs" and pick `Electricity cost (running total)` / `Gas cost (running total)`), supply/meter status, supplier name and messages, Zigbee link quality, stale-data alarms for electricity and gas, meter scaling read from the meters themselves (with defaults), gas readings on endpoint 2 or 3, a future-tariff guard, encrypted OTA, and several decoder fixes. See [CHANGELOG.md](CHANGELOG.md) for the full list, and [dashboard/](dashboard/) for an example Home Assistant dashboard:
+> **About this fork.** This is a fork of [gaza1994/Geo-Trio-ii-tap](https://github.com/gaza1994/Geo-Trio-ii-tap). The hardware and protocol write-up below is the original author's. The firmware here has been extended and tested on a SMETS2 install:
+>
+> - **Readings:** export meter, gas power from the meter's half-hour samples, weekly figures, gas readings on endpoint 2 or 3, meter scaling read from the meters themselves (with defaults).
+> - **Costs:** bill to date, billing period, running cost totals so the Energy dashboard's costs include the standing charges (choose "Use an entity tracking the total costs" and pick `Electricity cost (running total)` / `Gas cost (running total)`), and **custom tariffs** (single rate or time-of-use) for suppliers that don't put their tariff on the meter.
+> - **Status:** supply/meter status, electricity and gas supplier names and messages, Zigbee link quality, stale-data alarms for electricity and gas.
+> - **Meters and safety:** a future-tariff guard, encrypted OTA, and several decoder fixes.
+>
+> See [CHANGELOG.md](CHANGELOG.md) for the full list, and [dashboard/](dashboard/) for an example Home Assistant dashboard:
 >
 > ![Example dashboard](dashboard/dashboard.png)
 
@@ -219,7 +226,7 @@ Design decisions worth knowing about:
 - **Light on the database.** "Today"/"month"/cost sensors only publish when they've moved 10 Wh or 1p, and diagnostics every 5 minutes. Live power and the meter readings stay at full rate (every ~10 s), so the live view keeps pace with the IHD.
 - **Gas power from the meter.** The IHD asks the gas meter for each half hour's use (Get Sampled Data), so "Gas power" (W) is the meter's own half-hour average, the same figure the IHD shows. It goes unknown if no half-hour sample arrives for 65 minutes.
 - **Tells you when something new happens.** A list of every message kind seen (200 so far); anything new is logged and published to a sensor, with its raw bytes. The Zigbee chip's own status text (type 0x8028) gets its own sensor, so you can see things like `Initiating rejoin as MAC restored` when the IHD briefly loses the meter.
-- **Stale-data alarm.** A binary sensor turns on if no reading arrives for 5 minutes.
+- **Stale-data alarms.** "Electricity data stale" turns on if no electricity reading arrives for 5 minutes; "Gas data stale" if the newest gas half-hour sample ended over 65 minutes ago.
 - **Finds the Zigbee data at a fixed position.** The Smart Energy marker (`01 09`) is always at byte 9 of a meter-data frame. Searching from the start of the frame occasionally matched the checksum and status bytes instead (when they happened to read `01 09`), mis-filing a normal reading as a "new message kind". Fixed by searching from byte 9.
 
 ## Home Assistant
@@ -247,7 +254,7 @@ Full notes in [docs/home-assistant.md](docs/home-assistant.md). The essentials:
 ## Open questions
 
 - ~~**Solar export.**~~ **Confirmed** by a solar user in [issue #1](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/1): export is attribute **0x0001** (*CurrentSummationReceived*) on electricity endpoint 1, matching the value the Trio shows (6,700.787 → 6,703.116 kWh while import stood still), and live power **goes negative** while exporting (−2,642 W in their capture). The firmware publishes it as `Electricity export meter`.
-- **Time-of-use tariffs.** Mine is a single rate. Publish Price has tier fields I haven't seen used.
+- **Time-of-use tariffs.** Mine is a single rate. Publish Price has tier fields I haven't seen used. (This fork can price a time-of-use tariff itself when a supplier doesn't load it onto the meter: see [Custom tariff](docs/home-assistant.md#custom-tariff).)
 - **Message type 0x8073.** Valid, empty payload, rare. Probably an internal Zigbee stack event.
 
 PRs and captures welcome. [`tools/decode_log.py`](tools/decode_log.py) decodes any capture, and there's a sample in [`samples/`](samples/startup-burst.txt):

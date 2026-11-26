@@ -375,8 +375,8 @@ views:
               - { entity: sensor.geo_trio_tap_gas_calorific_value, name: Calorific value }
               - { entity: sensor.geo_trio_tap_gas_volume_correction_factor, name: Volume correction }
               - { entity: sensor.geo_trio_tap_gas_kwh_per_m3, name: kWh per m³ }
-              - type: divider
               - { entity: sensor.geo_trio_tap_billing_period, name: Billing period, icon: mdi:calendar-range }
+              - type: divider
               - { entity: sensor.geo_trio_tap_bill_to_date_total, name: Bill to date (total), icon: mdi:receipt-text }   # HA template helper
               - { entity: sensor.geo_trio_tap_tariff_source, name: Source }
               - { entity: sensor.geo_trio_tap_tariff_last_received, name: Last received }
@@ -443,7 +443,8 @@ views:
               - { entity: sensor.geo_trio_tap_frame_mismatch_count, name: Frame mismatches }
               - type: section
                 label: Messages
-              - { entity: sensor.geo_trio_tap_supplier, name: Supplier }
+              - { entity: sensor.geo_trio_tap_electricity_supplier, name: Electricity supplier }
+              - { entity: sensor.geo_trio_tap_gas_supplier, name: Gas supplier }
               - { entity: sensor.geo_trio_tap_supplier_message, name: Supplier message }
               - { entity: sensor.geo_trio_tap_zigbee_chip_message, name: Zigbee chip }
             grid_options: { columns: full }

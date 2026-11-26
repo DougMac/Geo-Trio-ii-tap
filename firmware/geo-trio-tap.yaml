@@ -1,8 +1,8 @@
 # Geo Trio II serial tap
 # J8 (Zigbee chip TX) -> GPIO20. Receive only.
 # Changes from the original: uart debug "bytes" raised to 512 (default 150 could split
-# long frames), API encryption + OTA password + fallback AP password on, web server added.
-# Needs trio_parser.h and trio_known.h in the same folder as this file.
+# long frames), API encryption, encrypted OTA, fallback AP password, web server added.
+# Needs trio_parser.h, trio_known.h and trio_tariff.h in the same folder as this file.
 
 # Default meter scaling, used until the meters' own scaling has been seen (sent in the Trio's start-up burst
 # and re-read about hourly, ~:06 past; saved to flash) or if the meter's values are rejected (see "Meter scaling" in section 3).
@@ -11,6 +11,17 @@ substitutions:
   elec_divisor: "1000"
   gas_divisor: "1000"
   cost_divisor: "100000"
+  # Custom tariff settings: values on first install only (then set in HA: Geo Trio Tap > Configuration).
+  # GBP incl. VAT. Used when "Electricity tariff" / "Gas tariff" is set to a Custom option, and as the fallback
+  # prices (on Meter) until the meter has sent its tariff. Off-peak times are local clock time, HH:MM:SS.
+  custom_elec_unit_rate: "0.30000"      # single rate, or the peak rate on time-of-use
+  custom_elec_offpeak_rate: "0.07000"
+  custom_elec_offpeak_start: "23:00:00"
+  custom_elec_offpeak_end: "06:00:00"
+  custom_elec_standing: "0.60000"       # GBP/day
+  custom_gas_unit_rate: "0.06000"
+  custom_gas_standing: "0.30000"        # GBP/day
+  custom_bill_day: "0"                  # bill to date restarts on this day of the month; 0 = follow the meter's billing period
 
 esphome:
   name: geo-trio-tap
@@ -18,6 +29,7 @@ esphome:
   includes:
     - trio_parser.h
     - trio_known.h
+    - trio_tariff.h
   on_boot:
     priority: -100
     then:
@@ -26,11 +38,19 @@ esphome:
           id(bad_frames).publish_state(id(g_bad_count));
           id(frame_mismatch_count).publish_state(0);
           if (!id(g_supplier_msg).empty()) id(supplier_msg).publish_state(id(g_supplier_msg));
-          if (!id(g_supplier_name).empty()) id(supplier_name).publish_state(id(g_supplier_name));
+          if (!id(g_gas_supplier).empty()) id(gas_supplier).publish_state(id(g_gas_supplier));
+          // electricity falls back to the gas supplier until the electricity meter sends its own (see section 2b)
+          if (!id(g_elec_supplier).empty()) id(elec_supplier).publish_state(id(g_elec_supplier));
+          else if (!id(g_gas_supplier).empty()) id(elec_supplier).publish_state(id(g_gas_supplier));
           if (!id(g_meter_scaling).empty()) id(meter_scaling).publish_state(id(g_meter_scaling));
           // show the saved running cost totals straight away, not "unknown" until the next cost frame
-          if (id(g_e_cost_prev) >= 0) id(elec_cost_total).publish_state(id(g_e_cost_total));
-          if (id(g_g_cost_prev) >= 0) id(gas_cost_total).publish_state(id(g_g_cost_total));
+          if (id(g_e_cost_prev) >= 0 || id(g_ce_mode) != 0) id(elec_cost_total).publish_state(id(g_e_cost_total));
+          if (id(g_g_cost_prev) >= 0 || id(g_cg_mode) != 0) id(gas_cost_total).publish_state(id(g_g_cost_total));
+          // custom tariff: settings are restored by now, so a changed choice can be applied (see custom_apply_mode)
+          id(g_booted) = true;
+      - script.execute: { id: custom_apply_mode, fuel: 0 }
+      - script.wait: custom_apply_mode
+      - script.execute: { id: custom_apply_mode, fuel: 1 }
 
 esp32:
   board: esp32-c3-devkitm-1
@@ -47,6 +67,14 @@ api:
   encryption:
     key: !secret geo_trio_api_key
   reboot_timeout: 0s   # keep running through long HA outages (default reboots after 15 min without HA)
+  # Count ESPHome log viewers (API clients other than Home Assistant): "Capture message examples" holds its
+  # lines until one is connected, so the Trio's start-up burst isn't lost while Wi-Fi and the viewer reconnect.
+  on_client_connected:
+    - lambda: |-
+        if (client_info.find("Home Assistant") == std::string::npos) { id(g_log_viewers) += 1; id(g_log_viewer_ms) = millis(); }
+  on_client_disconnected:
+    - lambda: |-
+        if (client_info.find("Home Assistant") == std::string::npos && id(g_log_viewers) > 0) id(g_log_viewers) -= 1;
 
 ota:
   - platform: esphome
@@ -94,8 +122,8 @@ preferences:
   flash_write_interval: 5min   # tariff values only change rarely
 
 # ---------------------------------------------------------------------------------------
-# Tariff, remembered across restarts. Defaults = an example UK bill (Nov 2026); replaced by
-# the meter's own values when the Trio sends its tariff (start-up / ~00:03).
+# Tariff from the meter, remembered across restarts (start-up / ~00:03). Until the meter has sent one
+# (g_tariff_from_meter false) the custom tariff settings are used instead; the initial values below are unused.
 globals:
   - { id: g_elec_rate,     type: float, restore_value: yes, initial_value: '0.19270' }   # 19.27p/kWh
   - { id: g_elec_standing, type: float, restore_value: yes, initial_value: '0.45090' }   # 45.09p/day
@@ -137,8 +165,12 @@ globals:
     type: std::string
     restore_value: yes
     max_restore_data_length: 200
-  # supplier name from the meters (Device Management ProviderName), kept across restarts: sent at Trio start-up
-  - id: g_supplier_name
+  # supplier name per meter (Device Management ProviderName), kept across restarts
+  - id: g_elec_supplier
+    type: std::string
+    restore_value: yes
+    max_restore_data_length: 64
+  - id: g_gas_supplier
     type: std::string
     restore_value: yes
     max_restore_data_length: 64
@@ -160,7 +192,32 @@ globals:
   - { id: g_g_cost_total, type: double, restore_value: yes, initial_value: '0' }
   - { id: g_g_cost_prev,  type: double, restore_value: yes, initial_value: '-1' }
   - { id: g_g_reset_day,  type: int,    restore_value: yes, initial_value: '0' }
+  # Custom tariff (Electricity tariff / Gas tariff = Custom ...): figures priced by the tap itself (custom_update script).
+  # ce = electricity, cg = gas. mode = the choice last applied (0 Meter, 1 Custom single rate, 2 Custom time-of-use).
+  - { id: g_ce_mode,  type: int,    restore_value: yes, initial_value: '0' }
+  - { id: g_ce_last,  type: double, restore_value: yes, initial_value: '-1' }   # meter kWh last priced
+  - { id: g_ce_today, type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_ce_week,  type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_ce_month, type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_ce_bill,  type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_ce_day,   type: int,    restore_value: yes, initial_value: '0' }    # year*1000 + day of year of "today"
+  - { id: g_cg_mode,  type: int,    restore_value: yes, initial_value: '0' }
+  - { id: g_cg_last,  type: double, restore_value: yes, initial_value: '-1' }   # gas kWh total last priced
+  - { id: g_cg_today, type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_cg_week,  type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_cg_month, type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_cg_bill,  type: double, restore_value: yes, initial_value: '0' }
+  - { id: g_cg_day,   type: int,    restore_value: yes, initial_value: '0' }
+  # Meter -> Custom applied, waiting for the meter's "today" kWh to start the custom figures (see custom_update)
+  - { id: g_ce_start_pending, type: bool, restore_value: yes, initial_value: 'false' }
+  - { id: g_cg_start_pending, type: bool, restore_value: yes, initial_value: 'false' }
+  - { id: g_meter_bill_day, type: int, restore_value: yes, initial_value: '0' }   # day of month of the meter's billing period start (0 = not seen)
+  - { id: g_e_meter_kwh, type: double, initial_value: '-1' }   # latest accepted electricity meter reading (kWh)
+  - { id: g_booted,      type: bool,   initial_value: 'false' } # on_boot has run (settings restored)
   - { id: g_capture_gen,  type: int,    initial_value: '0' }   # bumped each time "Capture message examples" is switched on
+  - { id: g_capture_q,    type: std::vector<std::string> }     # capture lines waiting for an ESPHome log viewer
+  - { id: g_log_viewers,  type: int,      initial_value: '0' } # API clients connected other than Home Assistant
+  - { id: g_log_viewer_ms, type: uint32_t, initial_value: '0' } # millis() when the last one connected
   # Meter scaling in use (raw x k), from the meters' own values; -1 = not seen yet, so the substitution defaults
   # are used. Saved to flash: they come at Trio start-up and about hourly (~:06 past).
   - { id: g_e_scale,      type: double, restore_value: yes, initial_value: '-1' }
@@ -286,17 +343,25 @@ uart:
               id(new_msg_count).publish_state(id(g_new_count));
               id(new_msg_last).publish_state(s + " " + hex);
             }
-            // Diagnostic: while "Capture message examples" is on, log the first frame of each kind in full
+            // Diagnostic: while "Capture message examples" is on, log the first frame of each kind in full.
+            // The lines are queued and written to the log by the 500ms interval once an ESPHome log viewer is
+            // connected, so nothing is lost before Wi-Fi and the viewer are back after a restart. The queue is
+            // capped at 80 frames (~40 KB); when full, kinds aren't marked as captured, so they're caught later.
             if (id(capture_examples).state) {
               static std::set<std::string> captured;
               static int gen = -1;
               if (gen != id(g_capture_gen)) { captured.clear(); gen = id(g_capture_gen); }   // fresh list each switch-on
-              std::string fresh;
-              for (auto &s : sigs)
-                if (captured.size() < 300 && captured.insert(s).second) fresh += (fresh.empty() ? "" : " ") + s;
-              if (!fresh.empty()) {
-                ESP_LOGI("trio", "CAPTURE kinds: %s", fresh.c_str());
-                ESP_LOGI("trio", "CAPTURE hex: %s", trio_hex(f.unescaped, 200).c_str());
+              auto &q = id(g_capture_q);
+              if (q.size() < 160) {
+                std::string fresh;
+                for (auto &s : sigs)
+                  if (captured.size() < 300 && captured.insert(s).second) fresh += (fresh.empty() ? "" : " ") + s;
+                if (!fresh.empty()) {
+                  char up[40];
+                  snprintf(up, sizeof up, "CAPTURE kinds (up %.1f s): ", millis() / 1000.0);
+                  q.push_back(up + fresh);
+                  q.push_back("CAPTURE hex: " + trio_hex(f.unescaped, 200));
+                }
               }
             }
           }
@@ -313,7 +378,7 @@ uart:
                 report_mismatch(w, trio_hex(f.payload, 60));
               }
             }
-            // Billing period (Publish Billing Period, cmd 0x09) -> "26 Oct – 26 Nov 2026"
+            // Billing period (Publish Billing Period, cmd 0x09) -> e.g. "01 Nov – 01 Dec 2026"
             {
               uint32_t bstart, bdur; uint8_t btype;
               if (trio_billing_period(f, bstart, bdur, btype)) {
@@ -342,6 +407,8 @@ uart:
                 ESP_LOGI("trio", "Billing period (ep%u): %s  [start %u, duration %u, type 0x%02X] payload %s",
                          f.endpoint, txt.c_str(), (unsigned) bstart, (unsigned) bdur, btype, trio_hex(f.payload, 40).c_str());
                 if (id(billing_period).state != txt) id(billing_period).publish_state(txt);
+                // monthly period: its start day is the "bill to date" reset day for the custom tariff (Bill period start day 0)
+                if ((btype & 0x0F) == 3 && bdur == 1 && id(g_meter_bill_day) != a.tm_mday) id(g_meter_bill_day) = a.tm_mday;
               }
             }
             // Future-tariff guard: a meter can hold a pending tariff (e.g. at a supplier or tariff change) or an
@@ -372,7 +439,8 @@ uart:
                 int ntiers = -1, tier = trio_price_tier(f, &ntiers);
                 if (tier >= 0) {
                   ESP_LOGI("trio", "Publish Price ep%u: tier %d of %d", f.endpoint, tier, ntiers);
-                  if (elec) id(elec_price_tier).publish_state(tier);
+                  // on a custom electricity tariff the tier comes from the custom settings (publish_tariff)
+                  if (elec && id(elec_tariff).active_index().value_or(0) == 0) id(elec_price_tier).publish_state(tier);
                 }
               }
               if ((v = trio_publish_price(f)) > 0 && v < 5) {
@@ -422,14 +490,31 @@ uart:
               id(supplier_msg).publish_state("(cancelled)");
             }
           }
-          // Supplier name (Device Management 0x0708 attr 0x0101 ProviderName), e.g. "Your Supplier".
-          // Both meters send it at Trio start-up; it should change at a change of supplier.
+          // Supplier name (Device Management 0x0708 attr 0x0101 ProviderName), e.g. "Your Supplier", one sensor per
+          // meter: electricity and gas can have different suppliers. Gas comes from the comms hub (ep2, ep3 on some
+          // Trios) at Trio start-up; the electricity meter (ep1) sent none until a change of supplier, then hourly.
+          // Until the electricity meter sends its own name, Electricity supplier shows the gas one (most homes have
+          // one supplier for both). Not the other way round: a home without gas should not get a gas supplier.
           {
             std::string name;
-            if (trio_string_attr(f, 0x0708, 0x0101, name) && !name.empty() && name != id(supplier_name).state) {
-              ESP_LOGI("trio", "Supplier (ep%u): \"%s\"", f.endpoint, name.c_str());
-              id(supplier_name).publish_state(name);
-              if (name != id(g_supplier_name)) { id(g_supplier_name) = name; global_preferences->sync(); }   // rare: save now
+            if (trio_string_attr(f, 0x0708, 0x0101, name) && !name.empty()) {
+              bool elec = f.endpoint == 1, gas = f.endpoint == 2 || f.endpoint == 3;
+              if (!elec && !gas) {
+                static std::set<std::string> told;
+                if (told.size() < 10 && told.insert(name).second)
+                  ESP_LOGW("trio", "Supplier from unexpected ep%u: \"%s\" (not shown)", f.endpoint, name.c_str());
+              } else {
+                std::string shown = elec ? id(elec_supplier).state : id(gas_supplier).state;
+                if (name != shown) {
+                  ESP_LOGI("trio", "%s supplier (ep%u): \"%s\"", elec ? "Electricity" : "Gas", f.endpoint, name.c_str());
+                  if (elec) id(elec_supplier).publish_state(name);
+                  else id(gas_supplier).publish_state(name);
+                }
+                if (gas && id(g_elec_supplier).empty() && id(elec_supplier).state != name)
+                  id(elec_supplier).publish_state(name);   // fallback, not saved as the electricity meter's own
+                std::string &saved = elec ? id(g_elec_supplier) : id(g_gas_supplier);
+                if (name != saved) { saved = name; global_preferences->sync(); }   // rare: save now
+              }
             }
           }
 
@@ -492,13 +577,16 @@ uart:
               mins_now = now.hour * 60 + now.minute;
             }
           }
+          // custom tariff in use: the meter's cost figures are not published (the custom_update script prices the kWh instead)
+          bool custom_e = id(elec_tariff).active_index().value_or(0) != 0;
+          bool custom_g = id(gas_tariff).active_index().value_or(0) != 0;
           // Bill to date = raw (0x0A00) / 10^digits (0x0A04 high nibble); checked against the Trio's Balance
           // screens 13 Nov. Published (and logged) only when it moves by 1p: the raw value changes every ~10 s.
           auto bill_publish = [&](bool gas) {
             static double last_e = -1, last_g = -1;   // last value published
             double raw = gas ? id(g_g_bill_raw) : id(g_e_bill_raw);
             int dg = gas ? id(g_g_bill_digits) : id(g_e_bill_digits);
-            if (raw < 0 || dg < 0) return;
+            if (raw < 0 || dg < 0 || (gas ? custom_g : custom_e)) return;
             double v = raw / std::pow(10.0, dg);
             double &last = gas ? last_g : last_e;
             if (v >= 0 && v < 100000 && (last < 0 || std::fabs(v - last) >= 0.01 || v < last)) {
@@ -609,7 +697,11 @@ uart:
                   double kwh = r * e_k(), last = flt.last;
                   TrioCheck c = trio_meter_check(flt, kwh, 10, 0.05, 1);
                   if (c == TRIO_ACCEPT_AFTER_GAP) ESP_LOGW("trio", "Electricity reading %.3f accepted after 3 consistent readings (last %.3f)", kwh, last);
-                  if (c == TRIO_ACCEPT || c == TRIO_ACCEPT_AFTER_GAP) id(elec_meter).publish_state(kwh);
+                  if (c == TRIO_ACCEPT || c == TRIO_ACCEPT_AFTER_GAP) {
+                    id(elec_meter).publish_state(kwh);
+                    id(g_e_meter_kwh) = kwh;
+                    if (custom_e) id(custom_update).execute(0, true);
+                  }
                   else if (c == TRIO_STALE) ESP_LOGD("trio", "Ignored stale electricity reading %.3f (last %.3f)", kwh, last);
                   else ESP_LOGW("trio", "Rejected electricity reading %.3f (last %.3f)", kwh, last);
                   break;
@@ -659,11 +751,18 @@ uart:
               switch (a.attr) {
                 case 0x051C: {
                   double cost = r * ec_k();
-                  id(elec_cost_today).publish_state(cost);
-                  double y = trio_cost_total(cost, id(g_elec_standing), id(g_e_cost_prev), id(g_e_cost_total), id(g_e_reset_day),
+                  // On a custom tariff the meter's cost is still followed (prev/reset day stay current, so switching back
+                  // to Meter carries on without a jump) but into a scratch total: the real total is the custom one.
+                  double scratch = id(g_e_cost_total);
+                  double &total = custom_e ? scratch : id(g_e_cost_total);
+                  double standing = id(g_tariff_from_meter) ? id(g_elec_standing) : id(elec_custom_standing).state;
+                  double y = trio_cost_total(cost, standing, id(g_e_cost_prev), total, id(g_e_reset_day),
                                              day_now, day_soon, mins_now);
-                  if (y >= 0) id(elec_cost_yesterday).publish_state(y);   // previous day's final cost, any amount
-                  id(elec_cost_total).publish_state(id(g_e_cost_total));
+                  if (!custom_e) {
+                    id(elec_cost_today).publish_state(cost);
+                    if (y >= 0) id(elec_cost_yesterday).publish_state(y);   // previous day's final cost, any amount
+                    id(elec_cost_total).publish_state(id(g_e_cost_total));
+                  }
                   // unit rate = change in cost / change in kWh, same day
                   double kwh = id(g_e_today_kwh);
                   if (kwh >= 0) {
@@ -677,17 +776,17 @@ uart:
                   }
                   // average unit rate today = (cost today - standing charge) / kWh today; shows time-of-use shifting.
                   // Blank until 0.5 kWh used, and across midnight while cost and kWh reset at different moments.
-                  {
-                    double avg = (kwh >= 0.5) ? (cost - id(g_elec_standing)) / kwh : NAN;
+                  if (!custom_e) {
+                    double avg = (kwh >= 0.5) ? (cost - standing) / kwh : NAN;
                     if (!(avg > 0 && avg < 2)) avg = NAN;
                     if (!std::isnan(avg) || !std::isnan(id(elec_avg_rate_today).state))
                       id(elec_avg_rate_today).publish_state(avg);
                   }
                   break;
                 }
-                case 0x051E: id(elec_cost_yesterday).publish_state(r * ec_k()); break;
-                case 0x0540: id(elec_cost_month).publish_state(r * ec_k()); break;
-                case 0x0530: id(elec_cost_week).publish_state(r * ec_k()); break;
+                case 0x051E: if (!custom_e) id(elec_cost_yesterday).publish_state(r * ec_k()); break;
+                case 0x0540: if (!custom_e) id(elec_cost_month).publish_state(r * ec_k()); break;
+                case 0x0530: if (!custom_e) id(elec_cost_week).publish_state(r * ec_k()); break;
               }
             } else if (gas_meter(a.endpoint) && a.cluster == 0x0702 && scale_ready(id(g_g_scale))) {
               switch (a.attr) {
@@ -718,6 +817,7 @@ uart:
                     }
                     // else: just below the saved base (stale frame): total unchanged
                     id(gas_meter_kwh).publish_state(id(g_gas_kwh_total));
+                    if (custom_g) id(custom_update).execute(1, true);
                   } else if (c == TRIO_STALE) ESP_LOGD("trio", "Ignored stale gas reading %.3f (last %.3f)", m3, last);
                   else ESP_LOGW("trio", "Rejected gas reading %.3f (last %.3f)", m3, last);
                   break;
@@ -759,11 +859,16 @@ uart:
               switch (a.attr) {
                 case 0x051C: {
                   double cost = r * gc_k();
-                  id(gas_cost_today).publish_state(cost);
-                  double y = trio_cost_total(cost, id(g_gas_standing), id(g_g_cost_prev), id(g_g_cost_total), id(g_g_reset_day),
+                  double scratch = id(g_g_cost_total);   // custom tariff: see electricity above
+                  double &total = custom_g ? scratch : id(g_g_cost_total);
+                  double standing = id(g_tariff_from_meter) ? id(g_gas_standing) : id(gas_custom_standing).state;
+                  double y = trio_cost_total(cost, standing, id(g_g_cost_prev), total, id(g_g_reset_day),
                                              day_now, day_soon, mins_now);
-                  if (y >= 0) id(gas_cost_yesterday).publish_state(y);   // previous day's final cost, any amount
-                  id(gas_cost_total).publish_state(id(g_g_cost_total));
+                  if (!custom_g) {
+                    id(gas_cost_today).publish_state(cost);
+                    if (y >= 0) id(gas_cost_yesterday).publish_state(y);   // previous day's final cost, any amount
+                    id(gas_cost_total).publish_state(id(g_g_cost_total));
+                  }
                   double kwh = id(g_g_today_kwh);
                   if (kwh >= 0) {
                     if (id(g_g_anchor_kwh) < 0 || kwh < id(g_g_anchor_kwh) || cost < id(g_g_anchor_cost)) {
@@ -779,11 +884,12 @@ uart:
                 case 0x051E:
                   // Just after midnight the meter can still report 0 for "yesterday" until its gas day rolls
                   // over (~00:35-01:00); a real gas cost is never 0 (standing charge), so skip it.
+                  if (custom_g) break;
                   if (r == 0 && mins_now >= 0 && mins_now < 90) { ESP_LOGD("trio", "Gas cost yesterday 0 before rollover, ignored"); break; }
                   id(gas_cost_yesterday).publish_state(r * gc_k());
                   break;
-                case 0x0540: id(gas_cost_month).publish_state(r * gc_k()); break;
-                case 0x0530: id(gas_cost_week).publish_state(r * gc_k()); break;
+                case 0x0540: if (!custom_g) id(gas_cost_month).publish_state(r * gc_k()); break;
+                case 0x0530: if (!custom_g) id(gas_cost_week).publish_state(r * gc_k()); break;
               }
             }
           }
@@ -807,6 +913,117 @@ script:
           if (id(g_y_g_cost) >= 0 && std::isnan(id(gas_cost_yesterday).state))  id(gas_cost_yesterday).publish_state(id(g_y_g_cost));
           ESP_LOGI("trio", "Restored yesterday values from flash");
 
+  # Custom tariff for one fuel (0 = electricity, 1 = gas): midnight, then price new use and publish the figures.
+  # priced = a new reading has arrived (electricity: g_e_meter_kwh, gas: g_gas_kwh_total); false = clock tick only.
+  # Does nothing while that fuel is on Meter. The running total is the same one the meter path uses, so the
+  # Energy dashboard sees one continuous total whichever is in use.
+  - id: custom_update
+    mode: queued
+    max_runs: 10
+    parameters:
+      fuel: int
+      priced: bool
+    then:
+      - lambda: |-
+          bool gas = fuel == 1;
+          int mode = (gas ? id(gas_tariff) : id(elec_tariff))->active_index().value_or(0);
+          if (mode == 0 || !id(g_booted)) return;
+          double &last  = gas ? id(g_cg_last)  : id(g_ce_last);
+          double &today = gas ? id(g_cg_today) : id(g_ce_today);
+          double &week  = gas ? id(g_cg_week)  : id(g_ce_week);
+          double &month = gas ? id(g_cg_month) : id(g_ce_month);
+          double &bill  = gas ? id(g_cg_bill)  : id(g_ce_bill);
+          double &total = gas ? id(g_g_cost_total) : id(g_e_cost_total);
+          int &day = gas ? id(g_cg_day) : id(g_ce_day);
+          double standing = gas ? id(gas_custom_standing).state : id(elec_custom_standing).state;
+          auto now = id(ha_time).now();
+          int m = now.is_valid() ? now.hour * 60 + now.minute : -1;
+          bool &pending = gas ? id(g_cg_start_pending) : id(g_ce_start_pending);
+          if (pending) {
+            // Start the custom figures (see custom_apply_mode). Today = standing charge + today's kWh so far at the
+            // rate in force now (exact for a single rate; on time-of-use, kWh used earlier today are priced at the
+            // current rate). This week / month / bill to date carry on from the meter's figures if it has sent
+            // them, else start from today. Waits for the meter's "today" kWh and a set clock. Gas: the meter's gas
+            // day rolls over ~00:35-01:00, so before 01:30 its "today" may still be yesterday's: counted as 0.
+            double kwh_today = gas ? id(g_g_today_kwh) : id(g_e_today_kwh);
+            if (kwh_today < 0 || !now.is_valid()) return;
+            if (gas && m < 90) kwh_today = 0;
+            double rate = gas ? id(gas_custom_unit).state
+                              : trio_custom_rate(mode, id(elec_custom_unit).state, id(elec_custom_offpeak).state, m,
+                                              id(elec_offpeak_start).hour * 60 + id(elec_offpeak_start).minute,
+                                              id(elec_offpeak_end).hour * 60 + id(elec_offpeak_end).minute);
+            today = standing + kwh_today * rate;
+            auto from = [&](float meter_value) { return std::isnan(meter_value) ? today : double(meter_value); };
+            week  = from((gas ? id(gas_cost_week)  : id(elec_cost_week))->state);
+            month = from((gas ? id(gas_cost_month) : id(elec_cost_month))->state);
+            bill  = from((gas ? id(gas_bill)       : id(elec_bill))->state);
+            // price from the latest reading on (none yet: the next one sets the baseline)
+            last = gas ? (id(g_gas_kwh_base_m3) > 0 ? id(g_gas_kwh_total) : -1.0) : id(g_e_meter_kwh);
+            day = now.year * 1000 + now.day_of_year;
+            pending = false;
+            ESP_LOGI("trio", "Custom tariff started (%s): today %.2f (%.3f kWh at %.5f + standing %.5f)",
+                     gas ? "gas" : "electricity", today, kwh_today, rate, standing);
+            global_preferences->sync();
+          }
+          if (now.is_valid()) {
+            int bd = id(bill_day).state >= 1 ? int(id(bill_day).state) : (id(g_meter_bill_day) > 0 ? id(g_meter_bill_day) : 1);
+            double y = -1;
+            if (trio_custom_rollover(now.year * 1000 + now.day_of_year, now.year, now.month, now.day_of_month, now.day_of_week,
+                                  bd, standing, day, today, week, month, bill, total, y)) {
+              ESP_LOGI("trio", "Custom tariff: %s cost yesterday %.2f, new day starts at standing charge %.5f",
+                       gas ? "gas" : "electricity", y, standing);
+              (gas ? id(gas_cost_yesterday) : id(elec_cost_yesterday))->publish_state(y);
+            }
+          }
+          if (priced) {
+            double reading = gas ? id(g_gas_kwh_total) : id(g_e_meter_kwh);
+            double rate = gas ? id(gas_custom_unit).state
+                              : trio_custom_rate(mode, id(elec_custom_unit).state, id(elec_custom_offpeak).state, m,
+                                              id(elec_offpeak_start).hour * 60 + id(elec_offpeak_start).minute,
+                                              id(elec_offpeak_end).hour * 60 + id(elec_offpeak_end).minute);
+            double c = reading >= 0 ? trio_custom_price(reading, rate, last) : 0;
+            today += c; week += c; month += c; bill += c; total += c;
+          }
+          (gas ? id(gas_cost_today) : id(elec_cost_today))->publish_state(today);
+          (gas ? id(gas_cost_week) : id(elec_cost_week))->publish_state(week);
+          (gas ? id(gas_cost_month) : id(elec_cost_month))->publish_state(month);
+          (gas ? id(gas_bill) : id(elec_bill))->publish_state(bill);
+          (gas ? id(gas_cost_total) : id(elec_cost_total))->publish_state(total);
+          if (!gas) {
+            // average unit rate today = (cost today - standing charge) / kWh today (the meter's "today")
+            double kwh = id(g_e_today_kwh);
+            double avg = (kwh >= 0.5) ? (today - standing) / kwh : NAN;
+            if (!(avg > 0 && avg < 2)) avg = NAN;
+            if (!std::isnan(avg) || !std::isnan(id(elec_avg_rate_today).state)) id(elec_avg_rate_today).publish_state(avg);
+          }
+
+  # A tariff choice changed (or boot: compare with the choice last applied, saved in flash).
+  # Meter -> Custom: the custom figures start in custom_update (needs the meter's "today" kWh). Custom -> Meter:
+  # the meter's figures take over again with its next frames. Between the two Custom options the figures carry on.
+  - id: custom_apply_mode
+    mode: queued
+    max_runs: 4
+    parameters:
+      fuel: int
+    then:
+      - lambda: |-
+          if (!id(g_booted)) return;   // during start-up the selects restore before the globals: on_boot runs this
+          bool gas = fuel == 1;
+          int mode = (gas ? id(gas_tariff) : id(elec_tariff))->active_index().value_or(0);
+          int &applied = gas ? id(g_cg_mode) : id(g_ce_mode);
+          if (mode != applied) {
+            int was = applied;
+            applied = mode;
+            static const char *names[] = {"Meter", "Custom single rate", "Custom time-of-use"};
+            ESP_LOGI("trio", "%s tariff: %s -> %s", gas ? "Gas" : "Electricity", names[was % 3], names[mode % 3]);
+            // Meter -> Custom: the custom figures start in custom_update, once the meter's "today" kWh is known
+            // (at start-up it arrives a few seconds after this runs)
+            if (was == 0 && mode != 0) (gas ? id(g_cg_start_pending) : id(g_ce_start_pending)) = true;
+            global_preferences->sync();
+          }
+      - script.execute: publish_tariff
+      - script.execute: { id: custom_update, fuel: !lambda 'return fuel;', priced: false }
+
   - id: tariff_settle
     mode: restart        # each new tariff message restarts the timer
     then:
@@ -817,22 +1034,48 @@ script:
       - script.execute: publish_tariff
       - lambda: 'global_preferences->sync();'   # save the new tariff now, not in the next 5-min batch
 
+  # Prices in use: the custom settings on a custom tariff (time-of-use: by the clock), else the meter's tariff, or the
+  # custom settings until the meter has sent one. Runs every minute, so the rate and tier follow the off-peak times.
   - id: publish_tariff
     then:
       - lambda: |-
-          id(elec_rate).publish_state(id(g_elec_rate));
-          id(elec_standing).publish_state(id(g_elec_standing));
-          id(gas_rate).publish_state(id(g_gas_rate));
-          id(gas_standing).publish_state(id(g_gas_standing));
+          int em = id(elec_tariff).active_index().value_or(0), gm = id(gas_tariff).active_index().value_or(0);
+          bool meter = id(g_tariff_from_meter);
+          auto now = id(ha_time).now();
+          int m = now.is_valid() ? now.hour * 60 + now.minute : -1;
+          int s = id(elec_offpeak_start).hour * 60 + id(elec_offpeak_start).minute;
+          int e = id(elec_offpeak_end).hour * 60 + id(elec_offpeak_end).minute;
+          double erate = em ? trio_custom_rate(em, id(elec_custom_unit).state, id(elec_custom_offpeak).state, m, s, e)
+                            : (meter ? id(g_elec_rate) : id(elec_custom_unit).state);
+          double estand = (em || !meter) ? id(elec_custom_standing).state : id(g_elec_standing);
+          double grate = (gm || !meter) ? id(gas_custom_unit).state : id(g_gas_rate);
+          double gstand = (gm || !meter) ? id(gas_custom_standing).state : id(g_gas_standing);
+          id(elec_rate).publish_state(erate);
+          id(elec_standing).publish_state(estand);
+          id(gas_rate).publish_state(grate);
+          id(gas_standing).publish_state(gstand);
           id(gas_cf).publish_state(id(g_gas_cf));
           id(gas_cv).publish_state(id(g_gas_cv));
           id(gas_kwh_per_m3).publish_state(id(g_gas_cf) * id(g_gas_cv) / 3.6);
-          id(gas_rate_m3).publish_state(id(g_gas_rate) * id(g_gas_cf) * id(g_gas_cv) / 3.6);
-          // one place decides the source, so it never flickers
+          id(gas_rate_m3).publish_state(grate * id(g_gas_cf) * id(g_gas_cv) / 3.6);
+          // custom electricity tariff: tier 2 = off-peak, 1 = unit rate (the meter's own tier is only logged)
+          if (em) {
+            int tier = (em == 2 && trio_in_window(m, s, e)) ? 2 : 1;
+            if (id(elec_price_tier).state != tier) id(elec_price_tier).publish_state(tier);
+          }
+          // one place decides the source, so it never flickers. The calculated rate comes from the meter's own
+          // cost / kWh, so it is checked against the meter's tariff whatever is in use. Electricity only: the
+          // result is shown with electricity (on Meter it replaces "meter"; on a custom tariff it's appended).
           float calc = id(elec_rate_calc).state;
-          bool differs = !std::isnan(calc) && std::fabs(calc - id(g_elec_rate)) > 0.005;
-          if (differs) id(tariff_source).publish_state("check: calculated rate differs");
-          else id(tariff_source).publish_state(id(g_tariff_from_meter) ? "meter" : "default");
+          bool differs = meter && !std::isnan(calc) && std::fabs(calc - id(g_elec_rate)) > 0.005;
+          auto src = [&](int mode, bool check) -> std::string {
+            std::string t = mode == 1 ? "custom single rate" : mode == 2 ? "custom time-of-use"
+                          : meter ? "meter" : "custom settings (no meter tariff yet)";
+            if (check && differs) t = mode ? t + " (meter rate check failed)" : "check: calculated rate differs";
+            return t;
+          };
+          std::string txt = (em == 0 && gm == 0) ? src(0, true) : "Elec: " + src(em, true) + " | Gas: " + src(gm, false);
+          if (id(tariff_source).state != txt) id(tariff_source).publish_state(txt);
           if (id(g_tariff_time) > 0) {
             auto t = ESPTime::from_epoch_local(id(g_tariff_time));
             id(tariff_last).publish_state(t.strftime("%Y-%m-%d %H:%M:%S"));
@@ -841,22 +1084,37 @@ script:
           }
 
 interval:
-  # Re-publish tariff values regularly (also re-checks the calculated rate against the stored one).
-  - interval: 5min
+  # Re-publish tariff values every minute (also re-checks the calculated rate against the stored one); the custom
+  # tariff's rate and tier follow the clock, and its figures roll over at midnight even without new readings.
+  - interval: 1min
     then:
       - script.execute: publish_tariff
+      - script.execute: { id: custom_update, fuel: 0, priced: false }
+      - script.execute: { id: custom_update, fuel: 1, priced: false }
   # Gas power: unknown if no half-hour sample has arrived for 65 min (the Trio normally asks every 30 min)
   - interval: 1min
     then:
       - lambda: |-
           if (!std::isnan(id(gas_power).state) && millis() - id(g_gas_sample_ms) > 65UL * 60 * 1000)
             id(gas_power).publish_state(NAN);
+  # "Capture message examples": write queued lines to the log while an ESPHome log viewer is connected
+  # (from 2 s after it connects, time to subscribe to the log), 4 lines (2 frames) per tick.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          auto &q = id(g_capture_q);
+          if (q.empty() || id(g_log_viewers) == 0 || millis() - id(g_log_viewer_ms) < 2000) return;
+          size_t n = std::min<size_t>(4, q.size());
+          for (size_t i = 0; i < n; i++) ESP_LOGI("trio", "%s", q[i].c_str());
+          q.erase(q.begin(), q.begin() + n);
 
 # ---------------------------------------------------------------------------------------
 switch:
   # Diagnostic: while on, log the full hex of the first frame of each message kind (starts a fresh list each time).
   # Keeps its state through restarts: the tap is powered by the Trio, so it restarts with it, and the Trio's
-  # start-up burst is what we want to capture.
+  # start-up burst is what we want to capture. Lines are held until an ESPHome log viewer is connected, so the
+  # log can be opened after the restart (see the 500ms interval). The state is saved to flash straight away, so
+  # the Trio can be restarted right after turning it on (otherwise it waits for flash_write_interval, 5 min).
   - platform: template
     id: capture_examples
     name: "Capture message examples"
@@ -865,7 +1123,57 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     on_turn_on:
-      - lambda: id(g_capture_gen) += 1;
+      - lambda: |-
+          id(g_capture_gen) += 1;
+          id(g_capture_q).clear();
+          global_preferences->sync();
+    on_turn_off:
+      - lambda: |-
+          id(g_capture_q).clear();
+          id(g_capture_q).shrink_to_fit();
+          global_preferences->sync();
+
+# ---------------------------------------------------------------------------------------
+# Custom tariff (see trio_tariff.h and the custom_update script). Meter = the meter's prices and cost figures (as
+# before). Custom single rate = one unit rate + standing charge. Custom time-of-use = the unit rate, and the off-peak
+# rate between the off-peak start and end (local time; may span midnight). The tap then prices the meter's kWh
+# itself: cost today / yesterday / week / month / bill to date / running total, unit rate, average rate, tier.
+select:
+  - platform: template
+    id: elec_tariff
+    name: "Electricity tariff"
+    icon: mdi:cash-clock
+    entity_category: config
+    options: ["Meter", "Custom single rate", "Custom time-of-use"]
+    initial_option: "Meter"
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: { id: custom_apply_mode, fuel: 0 }
+  - platform: template
+    id: gas_tariff
+    name: "Gas tariff"
+    icon: mdi:cash-clock
+    entity_category: config
+    options: ["Meter", "Custom single rate"]
+    initial_option: "Meter"
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: { id: custom_apply_mode, fuel: 1 }
+
+number:
+  - { platform: template, id: elec_custom_unit, name: "Electricity unit rate (custom)", unit_of_measurement: "GBP/kWh", icon: "mdi:currency-gbp", entity_category: config, mode: box, min_value: 0, max_value: 2, step: 0.00001, optimistic: true, restore_value: true, initial_value: "${custom_elec_unit_rate}", on_value: [ script.execute: publish_tariff ] }
+  - { platform: template, id: elec_custom_offpeak, name: "Electricity off-peak rate (custom)", unit_of_measurement: "GBP/kWh", icon: "mdi:currency-gbp", entity_category: config, mode: box, min_value: 0, max_value: 2, step: 0.00001, optimistic: true, restore_value: true, initial_value: "${custom_elec_offpeak_rate}", on_value: [ script.execute: publish_tariff ] }
+  - { platform: template, id: elec_custom_standing, name: "Electricity standing charge (custom)", unit_of_measurement: "GBP/d", icon: "mdi:currency-gbp", entity_category: config, mode: box, min_value: 0, max_value: 10, step: 0.00001, optimistic: true, restore_value: true, initial_value: "${custom_elec_standing}", on_value: [ script.execute: publish_tariff ] }
+  - { platform: template, id: gas_custom_unit, name: "Gas unit rate (custom)", unit_of_measurement: "GBP/kWh", icon: "mdi:currency-gbp", entity_category: config, mode: box, min_value: 0, max_value: 2, step: 0.00001, optimistic: true, restore_value: true, initial_value: "${custom_gas_unit_rate}", on_value: [ script.execute: publish_tariff ] }
+  - { platform: template, id: gas_custom_standing, name: "Gas standing charge (custom)", unit_of_measurement: "GBP/d", icon: "mdi:currency-gbp", entity_category: config, mode: box, min_value: 0, max_value: 10, step: 0.00001, optimistic: true, restore_value: true, initial_value: "${custom_gas_standing}", on_value: [ script.execute: publish_tariff ] }
+  # 1-31 = that day of the month (the last day in shorter months); 0 = the meter's billing period start, else the 1st
+  - { platform: template, id: bill_day, name: "Bill period start day", icon: "mdi:calendar-start", entity_category: config, mode: box, min_value: 0, max_value: 31, step: 1, optimistic: true, restore_value: true, initial_value: "${custom_bill_day}" }
+
+datetime:
+  - { platform: template, id: elec_offpeak_start, type: time, name: "Electricity off-peak start", entity_category: config, optimistic: true, restore_value: true, initial_value: "${custom_elec_offpeak_start}", on_value: [ script.execute: publish_tariff ] }
+  - { platform: template, id: elec_offpeak_end, type: time, name: "Electricity off-peak end", entity_category: config, optimistic: true, restore_value: true, initial_value: "${custom_elec_offpeak_end}", on_value: [ script.execute: publish_tariff ] }
 
 # ---------------------------------------------------------------------------------------
 sensor:
@@ -1021,8 +1329,9 @@ text_sensor:
   - { platform: template, id: frame_mismatch_last, name: "Last frame mismatch", icon: "mdi:magnify", entity_category: diagnostic }
   # Latest text message from the energy supplier (Messaging cluster 0x0703), e.g. a welcome message
   - { platform: template, id: supplier_msg, name: "Supplier message", icon: "mdi:message-alert-outline" }
-  # Supplier name from the meters (Device Management ProviderName)
-  - { platform: template, id: supplier_name, name: "Supplier", icon: "mdi:domain" }
+  # Supplier name from each meter (Device Management ProviderName)
+  - { platform: template, id: elec_supplier, name: "Electricity supplier", icon: "mdi:domain" }
+  - { platform: template, id: gas_supplier, name: "Gas supplier", icon: "mdi:domain" }
   - { platform: template, id: billing_period, name: "Billing period", icon: "mdi:calendar-range" }
   # Last plain-text line from the Trio's Zigbee chip (JN5169, msg 0x8028), e.g. "Initiating rejoin as MAC restored"
   - { platform: template, id: zigbee_msg, name: "Zigbee chip message", icon: "mdi:message-text-outline", entity_category: diagnostic }

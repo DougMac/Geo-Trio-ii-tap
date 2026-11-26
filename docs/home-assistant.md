@@ -25,7 +25,8 @@ Diagnostics:
 
 | Diagnostic | What it tells you |
 |---|---|
-| Tariff source | `meter` (normal), `default` (no tariff received yet), or `check: calculated rate differs` (the cost-per-kWh worked out from usage disagrees with the stored rate by more than 0.5p: a missed tariff change) |
+| Tariff source | `meter` (normal), `custom settings (no meter tariff yet)`, or `check: calculated rate differs` (the cost-per-kWh worked out from usage disagrees with the meter's rate by more than 0.5p: a missed tariff change). With a [custom tariff](#custom-tariff) it shows both fuels, e.g. `Elec: custom time-of-use \| Gas: meter` |
+| Electricity supplier / Gas supplier | the supplier name each meter sends (Electricity shows the gas one until the electricity meter sends its own) |
 | Tariff last received | when the meter last sent the tariff (on IHD startup and just after midnight) |
 | Electricity / gas unit rate (calculated) | cost change ÷ usage change, over 1 kWh, as a cross-check |
 | Damaged frames rejected / Last damaged frame | frames failing the checksum, with their raw bytes. Should stay near zero |
@@ -65,6 +66,27 @@ They'll differ by about the daily standing charges, and both are right:
 
 - **Energy dashboard**: usage × unit rate. No standing charges.
 - **C3 "cost today" sensors**: what the meter calculates, **including standing charges**. These match the bill.
+
+## Custom tariff
+
+Some suppliers bill a tariff the meter doesn't know about: for example an EV tariff whose cheap overnight rate never gets loaded onto the meter, so the IHD (and the meter's own costs) stay on a single rate. The tap can price your usage itself instead.
+
+**Settings → Devices → Geo Trio Tap → Configuration:**
+
+| Setting | What it does |
+|---|---|
+| Electricity tariff | `Meter` (default: the meter's own prices and costs), `Custom single rate`, or `Custom time-of-use` |
+| Gas tariff | `Meter` (default) or `Custom single rate` |
+| Electricity unit rate / off-peak rate / standing charge (custom) | your prices in GBP incl. VAT (unit rate = the peak rate on time-of-use) |
+| Electricity off-peak start / end | local clock time; the window may cross midnight (e.g. 23:00–06:00). Start = end means no off-peak |
+| Gas unit rate / standing charge (custom) | your gas prices |
+| Bill period start day | 1–31: "bill to date" restarts on that day (the last day in shorter months). 0 = follow the meter's billing period, else the 1st |
+
+On a custom tariff the tap works out today / yesterday / week / month / bill-to-date costs and the running total from the meter's kWh at your prices, publishes the rate in force as the unit rate (with price tier 2 during off-peak), and adds the standing charge at midnight. The meter's own cost figures are ignored for that fuel. Switching back to `Meter` returns to the meter's figures.
+
+The first values come from `substitutions` at the top of `geo-trio-tap.yaml` (`custom_elec_unit_rate` etc.); after that they're set in Home Assistant and kept across restarts. They're also the fallback prices on `Meter` until the meter has sent its tariff.
+
+Change the prices yourself when your supplier changes them: the tap can't know.
 
 ## Things that caught me out
 

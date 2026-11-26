@@ -76,11 +76,12 @@ static inline TrioFrame trio_decode(const std::vector<uint8_t> &raw) {
   // Meter data (0x8002) header: type(2) length(2) checksum(1), byte 5 = running sequence number (shared by a
   // request and its reply frames), byte 6 = varies with the contents, bytes 7-8 = 00 AB, then the profile
   // 01 09 at byte 9 (fixed; verified on live data 9-15 Nov 2026). If byte 9 isn't 01 09, fall back to a scan
-  // from byte 7 (so bytes 5-6 can't be mistaken for it); the YAML reports that as a frame mismatch.
+  // from byte 10 (the header, checksum and status bytes before it can read 01 09 by coincidence); the YAML
+  // reports that as a frame mismatch.
   size_t p = 0; bool found = false;
   if (u.size() > 16 && u[9] == 0x01 && u[10] == 0x09) { p = 9; found = true; }
   else
-    for (size_t i = 7; i + 7 < u.size(); i++)
+    for (size_t i = 10; i + 7 < u.size(); i++)
       if (u[i] == 0x01 && u[i + 1] == 0x09) { p = i; found = true; break; }
   if (!found) return f;
   f.profile_pos = uint8_t(p > 255 ? 255 : p);

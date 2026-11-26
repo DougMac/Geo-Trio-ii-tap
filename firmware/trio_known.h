@@ -120,6 +120,8 @@ static const std::set<std::string> TRIO_KNOWN = {
 
   // ---- Calendar (0x0707), Device Management (0x0708), Key Establishment (0x0800), electricity ----
   "E1-C0707-G0B",     // default response: Trio's calendar request unsupported
+  "E1-C0707-X00",     // Publish Calendar (seen after a supplier change, Nov 2026: "ACTIVE", 1 season / week / day profile; not decoded).
+                      // X01-X03 (day / week profiles, seasons) left unknown on purpose: they'd mean a time-of-use timetable.
   "E1-C0708-A0400",   // LowMediumThreshold (IHD traffic light, 1900; Trio's green/orange is ~1.5 kW)
   "E1-C0708-A0401",   // MediumHighThreshold (IHD traffic light, 3100; matches the Trio's red)
   "E1-C0708-G01-empty",   // ProviderName etc. (string attrs; read separately for Supplier) [used]
