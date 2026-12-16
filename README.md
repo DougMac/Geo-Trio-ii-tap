@@ -216,6 +216,7 @@ Design decisions worth knowing about:
 - **Gas power estimate.** The meter only reports gas every 30 minutes, so "Gas power" (kW) is worked out from how much the reading moved between reports. It's a half-hour figure, the same thing the IHD's gas cost-per-hour shows, and drops to 0 after 40 minutes with no gas.
 - **Tells you when something new happens.** A list of every message kind seen (200 so far); anything new is logged and published to a sensor, with its raw bytes. The Zigbee chip's own status text (type 0x8028) gets its own sensor, so you can see things like `Initiating rejoin as MAC restored` when the IHD briefly loses the meter.
 - **Stale-data alarm.** A binary sensor turns on if no reading arrives for 5 minutes.
+- **Settings for your meter's layout.** Which endpoint carries electricity, gas and each tariff, plus whether to publish the solar export meter, are `substitutions:` at the top of the YAML. The defaults match my meter; see [Endpoint layouts](docs/protocol.md#endpoint-layouts-on-other-meters) if yours differs.
 - **Finds the Zigbee data at a fixed position.** The Smart Energy marker (`01 09`) is always at byte 9 of a meter-data frame. Searching from the start of the frame occasionally matched the checksum and status bytes instead (when they happened to read `01 09`), mis-filing a normal reading as a "new message kind". Fixed by searching from byte 9.
 
 ## Home Assistant
@@ -233,7 +234,7 @@ Full notes in [docs/home-assistant.md](docs/home-assistant.md). The essentials:
 
 - **The `^ 0x08` unescape is correct.** I briefly suspected it should be `^ 0x10`. My captures settled it: only bytes 0x08–0x0F ever follow the `02` escape.
 - **"Damaged frames" weren't damaged.** Most of mine turned out to be the Zigbee chip's debug text, which doesn't carry a valid checksum. Logging the raw bytes of each rejected frame is what revealed it.
-- **Gas is endpoint 3.** Endpoint 2 only carries the gas tariff.
+- **Gas is endpoint 3 (on mine).** Endpoint 2 only carries the gas tariff. Other meters differ, hence the endpoint settings.
 - **Power the C3 from the IHD.** Then it boots alongside the IHD and catches the startup burst, which is when the tariff and history arrive.
 - **Flash saves are batched** (every 5 minutes by default), so a power cut can lose a value received just before. The firmware forces an immediate save for the tariff and yesterday values.
 - **ESPHome's "Update queued"** just means the Builder hasn't spotted the device on the network yet. It installs when it does.
@@ -242,7 +243,7 @@ Full notes in [docs/home-assistant.md](docs/home-assistant.md). The essentials:
 
 ## Open questions
 
-- ~~**Solar export.**~~ **Confirmed** by a solar user in [issue #1](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/1): export is attribute **0x0001** (*CurrentSummationReceived*) on electricity endpoint 1, matching the value the Trio shows (6,700.787 → 6,703.116 kWh while import stood still), and live power **goes negative** while exporting (−2,642 W in their capture). The firmware publishes it as `Electricity export meter`.
+- ~~**Solar export.**~~ **Confirmed** by a solar user in [issue #1](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/1): export is attribute **0x0001** (*CurrentSummationReceived*) on electricity endpoint 1, matching the value the Trio shows (6,700.787 → 6,703.116 kWh while import stood still), and live power **goes negative** while exporting (−2,642 W in their capture). The firmware publishes it as `Electricity export meter` (added by [DougMac in #9](https://github.com/gaza1994/Geo-Trio-ii-tap/pull/9)); it's off by default, so set `export_meter: "true"` if you have solar.
 - **Time-of-use tariffs.** Mine is a single rate. Publish Price has tier fields I haven't seen used.
 - **Message type 0x8073.** Valid, empty payload, rare. Probably an internal Zigbee stack event.
 
@@ -252,9 +253,16 @@ PRs and captures welcome. [`tools/decode_log.py`](tools/decode_log.py) decodes a
 python3 tools/decode_log.py samples/startup-burst.txt --summary
 ```
 
+## From the community
+
+- **[DougMac's fork](https://github.com/DougMac/Geo-Trio-ii-tap)** goes further: costs including standing charges, custom and time-of-use tariffs, meter scaling read from the meters, and more status sensors. See its [CHANGELOG](https://github.com/DougMac/Geo-Trio-ii-tap/blob/main/CHANGELOG.md).
+- **[IAmOrion's web dashboard](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/6)**: a page served straight from the C3, alongside Home Assistant (electricity only, but adaptable).
+- **[robinalden's SMETS1 notes](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/7)**: a 2017 board on SMETS1 meters, with a different endpoint layout and how he told the tariffs apart.
+
 ## Credits and licence
 
 - [nadnerb33/geotrio2mqtt](https://github.com/nadnerb33/geotrio2mqtt) for finding J8 and the NXP framing.
+- Contributors: [goatie999](https://github.com/goatie999) (solar export confirmation and the first export PR), [DougMac](https://github.com/DougMac) (export meter), [kaymyst](https://github.com/kaymyst) (gas on endpoint 2), [robinalden](https://github.com/robinalden) (SMETS1 layout), [yapweiliang](https://github.com/yapweiliang) (2022 board ground points), [IAmOrion](https://github.com/IAmOrion) (web dashboard).
 - The Zigbee Smart Energy specification (ZCL clusters 0x0700, 0x0702, 0x0705). The serial framing resembles NXP's JN516x host protocol as used by ZiGate; I worked the details (escape, checksum, length) out from captures, so trust the description here over other sources.
 
 MIT licence, see [LICENSE](LICENSE).
