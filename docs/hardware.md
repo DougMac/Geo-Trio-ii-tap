@@ -38,7 +38,7 @@ A UART idles high and pulls low for each bit, so the data pin shows a slightly-b
 
 Leave **J9** (`ZB U1`) alone; it's the Zigbee chip's second UART and carries nothing useful here.
 
-**Other ground points**, found by [yapweiliang in issue #4](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/4) on the same 2022 board: **J8 pin 1, J9 pin 1, J10 pin 1**, and the **test point next to BT2**. Handy if BT2 is awkward to reach. They also found that the test point above J8 sits at the supply voltage (5 V on USB, the battery voltage on batteries). Nobody has checked whether it can supply enough current for the C3, so I'd still use TP69.
+**Other ground points**, found by [yapweiliang in issue #4](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/4) on the same 2022 board: the **test point next to BT2**, and a ground pin on each of the **J8, J9 and J10** headers. Careful with the header ones: pin numbering isn't printed on the board, and on mine the J8 pad nearest the `J8` label is **TX**, not ground. Grounding TX stops all readings. Whichever pad you use, check it beeps to BT2 on continuity first. They also found that the test point above J8 sits at the supply voltage (5 V on USB, the battery voltage on batteries). Nobody has checked whether it can supply enough current for the C3, so I'd still use TP69.
 
 ## Test without soldering
 
