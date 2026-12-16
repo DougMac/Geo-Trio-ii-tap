@@ -2,6 +2,17 @@
 # See ../README.md. Put trio_parser.h and trio_known.h in the same folder as this file.
 # The tariff defaults in `globals:` are the author's (Nov 2026); they are only used until the meter sends its own.
 
+# ---- Your meter's layout ------------------------------------------------------
+# Which Zigbee endpoint carries what. The defaults are the author's 2022-board Trio II
+# (SMETS2). Other meters number them differently: see docs/protocol.md
+# ("Endpoint layouts") and capture with stage1-raw-logger.yaml if your sensors stay Unknown.
+substitutions:
+  elec_ep: "1"          # electricity readings and costs (clusters 0x0702 / 0x0705)
+  gas_ep: "3"           # gas readings and costs (0x0702 / 0x0705), e.g. "2" on some meters (#8)
+  elec_tariff_ep: "1"   # electricity tariff messages (Price cluster 0x0700)
+  gas_tariff_ep: "2"    # gas tariff messages (Price cluster 0x0700)
+  export_meter: "false" # "true" to publish "Electricity export meter" (solar export, #9)
+
 esphome:
   name: geo-trio-tap
   friendly_name: Geo Trio Tap
@@ -144,13 +155,21 @@ uart:
           // ---- 1. "New kind of message?" -> HA ------------------------------------
           {
             std::vector<std::string> sigs; char b[48];
+            // trio_known.h uses the default layout (electricity 1, gas 3, gas tariff 2); map the
+            // configured endpoints back to it so a different layout isn't flagged as "new".
+            // The raw bytes logged below still show the real endpoint.
+            auto ep = [](uint8_t e, uint16_t cl) -> unsigned {
+              if (cl == 0x0702 || cl == 0x0705) { if (e == ${gas_ep}) return 3; if (e == ${elec_ep}) return 1; }
+              if (cl == 0x0700) { if (e == ${gas_tariff_ep}) return 2; if (e == ${elec_tariff_ep}) return 1; }
+              return e;
+            };
             if (f.msg_type != 0x8002) { snprintf(b, sizeof b, "M%04X", f.msg_type); sigs.push_back(b); }
             else if (!f.zcl) sigs.push_back("M8002-raw");
-            else if (f.cluster_specific) { snprintf(b, sizeof b, "E%u-C%04X-X%02X", f.endpoint, f.cluster, f.cmd); sigs.push_back(b); }
-            else if (f.cmd != 0x01 && f.cmd != 0x0a) { snprintf(b, sizeof b, "E%u-C%04X-G%02X", f.endpoint, f.cluster, f.cmd); sigs.push_back(b); }
+            else if (f.cluster_specific) { snprintf(b, sizeof b, "E%u-C%04X-X%02X", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
+            else if (f.cmd != 0x01 && f.cmd != 0x0a) { snprintf(b, sizeof b, "E%u-C%04X-G%02X", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
             else {
-              for (auto &a : f.attrs) { snprintf(b, sizeof b, "E%u-C%04X-A%04X", a.endpoint, a.cluster, a.attr); sigs.push_back(b); }
-              if (f.attrs.empty()) { snprintf(b, sizeof b, "E%u-C%04X-G%02X-empty", f.endpoint, f.cluster, f.cmd); sigs.push_back(b); }
+              for (auto &a : f.attrs) { snprintf(b, sizeof b, "E%u-C%04X-A%04X", ep(a.endpoint, a.cluster), a.cluster, a.attr); sigs.push_back(b); }
+              if (f.attrs.empty()) { snprintf(b, sizeof b, "E%u-C%04X-G%02X-empty", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
             }
             for (auto &s : sigs) {
               if (TRIO_KNOWN.count(s) || reported.count(s)) continue;
@@ -166,7 +185,7 @@ uart:
           // ---- 2. Tariff commands from the meter ----------------------------------
           if (f.zcl && f.cluster == 0x0700 && f.cluster_specific) {
             double v; bool changed = false;
-            bool elec = f.endpoint == 1, gas = f.endpoint == 2;
+            bool elec = f.endpoint == ${elec_tariff_ep}, gas = f.endpoint == ${gas_tariff_ep};
             if ((v = trio_publish_price(f)) > 0 && v < 5) {
               if (elec) { id(g_elec_rate) = v; changed = true; }
               if (gas)  { id(g_gas_rate) = v;  changed = true; }
@@ -189,7 +208,7 @@ uart:
           // ---- 3. Readings --------------------------------------------------------
           for (auto &a : f.attrs) {
             double r = double(a.raw);
-            if (a.endpoint == 1 && a.cluster == 0x0702) {
+            if (a.endpoint == ${elec_ep} && a.cluster == 0x0702) {
               switch (a.attr) {
                 case 0x0400: if (r > -20000 && r < 30000) { id(elec_power).publish_state(r); id(g_last_reading_ms) = millis(); } break;
                 case 0x0000: {
@@ -201,6 +220,7 @@ uart:
                   break;
                 }
                 case 0x0001: {   // export register (CurrentSummationReceived), confirmed in issue #1
+                  if (!${export_meter}) break;   // off unless export_meter: "true"
                   double kwh = r / 1000.0;
                   double last = id(g_last_export_kwh);
                   if (last == 0 || (kwh >= last && kwh - last < 10)) { id(g_last_export_kwh) = kwh; id(elec_export_meter).publish_state(kwh); }
@@ -219,7 +239,7 @@ uart:
                 case 0x0403: id(elec_yesterday).publish_state(r / 1000.0); break;
                 case 0x0440: id(elec_month).publish_state(r / 1000.0); break;
               }
-            } else if (a.endpoint == 1 && a.cluster == 0x0705) {
+            } else if (a.endpoint == ${elec_ep} && a.cluster == 0x0705) {
               switch (a.attr) {
                 case 0x051C: {
                   double cost = r / 100000.0;
@@ -242,7 +262,7 @@ uart:
                 case 0x051E: id(elec_cost_yesterday).publish_state(r / 100000.0); break;
                 case 0x0540: id(elec_cost_month).publish_state(r / 100000.0); break;
               }
-            } else if (a.endpoint == 3 && a.cluster == 0x0702) {
+            } else if (a.endpoint == ${gas_ep} && a.cluster == 0x0702) {
               switch (a.attr) {
                 case 0x0000: {
                   double m3 = r / 1000.0;
@@ -285,7 +305,7 @@ uart:
                 case 0x0C03: id(gas_yesterday).publish_state(r / 1000.0); break;
                 case 0x0C40: id(gas_month).publish_state(r / 1000.0); break;
               }
-            } else if (a.endpoint == 3 && a.cluster == 0x0705) {
+            } else if (a.endpoint == ${gas_ep} && a.cluster == 0x0705) {
               switch (a.attr) {
                 case 0x051C: {
                   double cost = r / 100000.0;
@@ -359,7 +379,7 @@ sensor:
   # Electricity
   - { platform: template, id: elec_power, name: "Electricity power", unit_of_measurement: W, device_class: power, state_class: measurement, accuracy_decimals: 0 }
   - { platform: template, id: elec_meter, name: "Electricity meter", unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
-  - { platform: template, id: elec_export_meter, name: "Electricity export meter", unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
+  - { platform: template, id: elec_export_meter, name: "Electricity export meter", internal: '${ export_meter != "true" }', unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
   - { platform: template, id: elec_today, name: "Electricity today", unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3, filters: [ { delta: 0.01 } ] }
   - platform: template
     id: elec_yesterday

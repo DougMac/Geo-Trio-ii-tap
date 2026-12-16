@@ -103,6 +103,30 @@ Attribute IDs and values are **little-endian**. A practical way to find the ZCL 
 | **2** | 0x0700 | **gas tariff** only |
 | **3** | 0x0702, 0x0705 | **gas** readings and costs |
 
+### Endpoint layouts on other meters
+
+That table is my meter (2022 board, SMETS2). Not every meter numbers its endpoints the same way, so the firmware has four settings at the top of `geo-trio-tap.yaml`:
+
+```yaml
+substitutions:
+  elec_ep: "1"          # electricity readings and costs
+  gas_ep: "3"           # gas readings and costs
+  elec_tariff_ep: "1"   # electricity tariff
+  gas_tariff_ep: "2"    # gas tariff
+```
+
+Layouts reported so far:
+
+| Meter | Electricity | Gas | Electricity tariff | Gas tariff | Settings |
+|---|---|---|---|---|---|
+| Mine (2022 board, SMETS2) | 1 | 3 | 1 | 2 | the defaults |
+| [kaymyst, PR #8](https://github.com/gaza1994/Geo-Trio-ii-tap/pull/8) | 1 | **2** | 1 | 2 | `gas_ep: "2"` |
+| [robinalden, issue #7](https://github.com/gaza1994/Geo-Trio-ii-tap/issues/7) (2017 board, SMETS1) | **2** | **1** (and 17) | **1** | **1** | partly: see below |
+
+On robinalden's SMETS1 meter **both tariffs arrive on endpoint 1** and can only be told apart by the text labels inside them (`Tier1` for the gas unit price, 11 spaces for electricity, and so on). The settings above can't express that, so the firmware doesn't handle that layout yet. His issue has the full decode if you want to add it.
+
+If your sensors stay Unknown and "New message kinds" keeps climbing, flash [`stage1-raw-logger.yaml`](../firmware/stage1-raw-logger.yaml), run the capture through [`tools/decode_log.py`](../tools/decode_log.py), and look at which endpoints the 0x0702 frames arrive on.
+
 ## Metering (0x0702) and cost (0x0705) attributes
 
 The meter tells you its own scaling: attribute 0x0300 (unit of measure) is 0 = kWh for electricity and 1 = m³ for gas, and 0x0302 (divisor) is 1000 for both.
