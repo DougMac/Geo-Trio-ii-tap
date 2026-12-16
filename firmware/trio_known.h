@@ -108,6 +108,7 @@ static const std::set<std::string> TRIO_KNOWN = {
   "E2-C0700-X03",
   "E2-C0700-X04",
   "E2-C0700-X09",
+  "E2-C0700-G0B",       // Default Response on the gas Price endpoint: an acknowledgement, harmless
   "E2-C0703-G0B",
   "E2-C0707-G0B",
   "E2-C0708-A0200",

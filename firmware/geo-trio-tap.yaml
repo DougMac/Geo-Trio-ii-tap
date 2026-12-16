@@ -2,6 +2,17 @@
 # See ../README.md. Put trio_parser.h and trio_known.h in the same folder as this file.
 # The tariff defaults in `globals:` are the author's (Nov 2026); they are only used until the meter sends its own.
 
+# ---- Your meter's layout ------------------------------------------------------
+# Which Zigbee endpoint carries what. The defaults are the author's 2022-board Trio II
+# (SMETS2). Other meters number them differently: see docs/protocol.md
+# ("Endpoint layouts") and capture with stage1-raw-logger.yaml if your sensors stay Unknown.
+substitutions:
+  elec_ep: "1"          # electricity readings and costs (clusters 0x0702 / 0x0705)
+  gas_ep: "3"           # gas readings and costs (0x0702 / 0x0705), e.g. "2" on some meters (#8)
+  elec_tariff_ep: "1"   # electricity tariff messages (Price cluster 0x0700)
+  gas_tariff_ep: "2"    # gas tariff messages (Price cluster 0x0700)
+  export_meter: "false" # "true" to publish "Electricity export meter" (solar export, #9)
+
 esphome:
   name: geo-trio-tap
   friendly_name: Geo Trio Tap
@@ -166,7 +177,7 @@ uart:
           // ---- 2. Tariff commands from the meter ----------------------------------
           if (f.zcl && f.cluster == 0x0700 && f.cluster_specific) {
             double v; bool changed = false;
-            bool elec = f.endpoint == 1, gas = f.endpoint == 2;
+            bool elec = f.endpoint == ${elec_tariff_ep}, gas = f.endpoint == ${gas_tariff_ep};
             if ((v = trio_publish_price(f)) > 0 && v < 5) {
               if (elec) { id(g_elec_rate) = v; changed = true; }
               if (gas)  { id(g_gas_rate) = v;  changed = true; }
@@ -189,7 +200,7 @@ uart:
           // ---- 3. Readings --------------------------------------------------------
           for (auto &a : f.attrs) {
             double r = double(a.raw);
-            if (a.endpoint == 1 && a.cluster == 0x0702) {
+            if (a.endpoint == ${elec_ep} && a.cluster == 0x0702) {
               switch (a.attr) {
                 case 0x0400: if (r > -20000 && r < 30000) { id(elec_power).publish_state(r); id(g_last_reading_ms) = millis(); } break;
                 case 0x0000: {
@@ -201,6 +212,7 @@ uart:
                   break;
                 }
                 case 0x0001: {   // export register (CurrentSummationReceived), confirmed in issue #1
+                  if (!${export_meter}) break;   // off unless export_meter: "true"
                   double kwh = r / 1000.0;
                   double last = id(g_last_export_kwh);
                   if (last == 0 || (kwh >= last && kwh - last < 10)) { id(g_last_export_kwh) = kwh; id(elec_export_meter).publish_state(kwh); }
@@ -219,7 +231,7 @@ uart:
                 case 0x0403: id(elec_yesterday).publish_state(r / 1000.0); break;
                 case 0x0440: id(elec_month).publish_state(r / 1000.0); break;
               }
-            } else if (a.endpoint == 1 && a.cluster == 0x0705) {
+            } else if (a.endpoint == ${elec_ep} && a.cluster == 0x0705) {
               switch (a.attr) {
                 case 0x051C: {
                   double cost = r / 100000.0;
@@ -242,7 +254,7 @@ uart:
                 case 0x051E: id(elec_cost_yesterday).publish_state(r / 100000.0); break;
                 case 0x0540: id(elec_cost_month).publish_state(r / 100000.0); break;
               }
-            } else if (a.endpoint == 3 && a.cluster == 0x0702) {
+            } else if (a.endpoint == ${gas_ep} && a.cluster == 0x0702) {
               switch (a.attr) {
                 case 0x0000: {
                   double m3 = r / 1000.0;
@@ -285,7 +297,7 @@ uart:
                 case 0x0C03: id(gas_yesterday).publish_state(r / 1000.0); break;
                 case 0x0C40: id(gas_month).publish_state(r / 1000.0); break;
               }
-            } else if (a.endpoint == 3 && a.cluster == 0x0705) {
+            } else if (a.endpoint == ${gas_ep} && a.cluster == 0x0705) {
               switch (a.attr) {
                 case 0x051C: {
                   double cost = r / 100000.0;
@@ -359,7 +371,7 @@ sensor:
   # Electricity
   - { platform: template, id: elec_power, name: "Electricity power", unit_of_measurement: W, device_class: power, state_class: measurement, accuracy_decimals: 0 }
   - { platform: template, id: elec_meter, name: "Electricity meter", unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
-  - { platform: template, id: elec_export_meter, name: "Electricity export meter", unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
+  - { platform: template, id: elec_export_meter, name: "Electricity export meter", internal: '${ export_meter != "true" }', unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
   - { platform: template, id: elec_today, name: "Electricity today", unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3, filters: [ { delta: 0.01 } ] }
   - platform: template
     id: elec_yesterday
