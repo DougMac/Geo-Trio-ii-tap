@@ -263,11 +263,11 @@ uart:
           }
 
           // Zigbee link quality: the byte after the destination address (profile+12) in each meter data frame.
-          // It moves in steps of 3 (seen 22-52) and x3 matches the chip's beacon LQI (~115-118), so it is
-          // published x3 on the usual 0-255 LQI scale. Same radio link for elec and gas (gas comes via the
-          // comms hub). Averaged over 60 s by the sensor's filter. (Header capture 14 Nov 2026.)
+          // It is the LQI itself, on the same scale as the LQI in the chip's beacon messages (both only take the
+          // values 1, 4, 7, 10... in steps of 3). Seen here: 50+ good, 30-50 normal, under 20 poor. Same radio
+          // link for elec and gas (gas comes via the comms hub). Averaged over 60 s by the sensor's filter.
           if (f.msg_type == 0x8002 && f.profile_pos != 0 && size_t(f.profile_pos) + 12 < f.unescaped.size())
-            id(zigbee_link_quality).publish_state(f.unescaped[f.profile_pos + 12] * 3);
+            id(zigbee_link_quality).publish_state(f.unescaped[f.profile_pos + 12]);
 
           // Frame mismatch monitoring ("Frame mismatch count" / "Last frame mismatch"), one counter for all three checks.
           // Profile and ZCL use fixed positions (byte 9, profile+19); a mismatch = the fallback scan had to be used.
