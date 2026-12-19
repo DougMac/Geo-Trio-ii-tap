@@ -801,7 +801,7 @@ uart:
                     id(gas_meter_m3).publish_state(m3);
                     double kf = id(g_gas_cf) * id(g_gas_cv) / 3.6;
                     double base = id(g_gas_kwh_base_m3);
-                    if (base <= 0 || id(g_gas_kwh_total) <= 0) {
+                    if (id(g_gas_kwh_total) <= 0) {   // not base <= 0: a replacement meter can read exactly 0
                       // first ever reading: start the running total from the meter itself
                       id(g_gas_kwh_total) = m3 * kf;
                       id(g_gas_kwh_base_m3) = m3;
