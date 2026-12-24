@@ -22,6 +22,7 @@ struct TrioFrame {
   bool cluster_specific = false;
   std::vector<uint8_t> payload;   // ZCL payload after the command byte
   std::vector<TrioAttr> attrs;    // decoded attributes (global read-response / report)
+  bool invalid_dropped = false;   // an attribute was skipped as ZCL "invalid / not available"
   std::vector<uint8_t> unescaped;
 };
 
@@ -114,7 +115,7 @@ static inline TrioFrame trio_decode(const std::vector<uint8_t> &raw) {
       bool unsigned_like = (type >= 0x20 && type <= 0x27) || type == 0x30 || type == 0x31;
       bool invalid = (unsigned_like && v == all) ||
                      (trio_type_signed(type) && v == (1ULL << (sz * 8 - 1)));
-      if (invalid) continue;
+      if (invalid) { f.invalid_dropped = true; continue; }
     }
     int64_t sv = int64_t(v);
     if (trio_type_signed(type) && sz < 8 && ((v >> (sz * 8 - 1)) & 1)) sv = int64_t(v | (~0ULL << (sz * 8)));

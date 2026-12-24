@@ -166,7 +166,7 @@ uart:
             else if (f.cmd != 0x01 && f.cmd != 0x0a) { snprintf(b, sizeof b, "E%u-C%04X-G%02X", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
             else {
               for (auto &a : f.attrs) { snprintf(b, sizeof b, "E%u-C%04X-A%04X", ep(a.endpoint, a.cluster), a.cluster, a.attr); sigs.push_back(b); }
-              if (f.attrs.empty()) { snprintf(b, sizeof b, "E%u-C%04X-G%02X-empty", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
+              if (f.attrs.empty() && !f.invalid_dropped) { snprintf(b, sizeof b, "E%u-C%04X-G%02X-empty", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
             }
             for (auto &s : sigs) {
               if (TRIO_KNOWN.count(s) || reported.count(s)) continue;
